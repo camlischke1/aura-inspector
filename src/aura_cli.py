@@ -56,13 +56,25 @@ def audit(url, cookies, object_list, output_dir, proxy, fetch_max_data=False, in
 		logger.error('Could not find any objects')
 		exit()
 
+	# Check object permissions
+	object_info = aura.get_object_info(objects)
+
+	# Get accessible lists per object
+	lists_by_object = aura.get_lists_by_object(objects)
+
 	all_records = []
 	all_records_gql = []
+	record_details = []
 	if not fetch_max_data:
 		# Get records of all objects
 		all_records = aura.get_records(objects)
 		if aura.gql_enabled:
 			all_records_gql = aura.get_records_graphql(objects, records_per_action=100, fetch_all=False)
+
+		# Extract record IDs and retrieve full record details
+		record_ids = aura.extract_record_ids_from_items(all_records)
+		if record_ids:
+			record_details = aura.get_record_details(record_ids)
 	all_ui_lists = dict()
 
 
@@ -70,7 +82,7 @@ def audit(url, cookies, object_list, output_dir, proxy, fetch_max_data=False, in
 	recordlists = aura.get_records_ui_list(objects)
 
 	home_urls = aura.get_object_home_urls()
-	
+
 	print('')
 	print('--- Summary ---')
 	print(draw_table(all_records))
@@ -100,7 +112,10 @@ def audit(url, cookies, object_list, output_dir, proxy, fetch_max_data=False, in
 		write_misc_to_directory(home_urls, output_dir, sub_dir='misc',file_name='homeurls.json')
 		write_misc_to_directory(aura.csp_trusted, output_dir, sub_dir='misc',file_name='csp_trusted_sites.json')
 		write_misc_to_directory(custom_controllers, output_dir, sub_dir='misc',file_name='custom_controllers.json')
-		
+		write_misc_to_directory(object_info, output_dir, sub_dir='misc',file_name='object_info.json')
+		write_misc_to_directory(lists_by_object, output_dir, sub_dir='misc',file_name='lists_by_object.json')
+		write_misc_to_directory(record_details, output_dir, sub_dir='misc',file_name='record_details.json')
+
 		logger.info(f'Please check the {output_dir} folder for retrieved records, object home URLs and records UI list record URLs')
 		logger.warning('The object home URLs and records UI list need to be checked manually at the moment to verify whether any sensitive data or panel is available')
 

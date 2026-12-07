@@ -15,6 +15,7 @@
 import requests
 import re, json
 import traceback
+import time
 from colored_logger import logger
 from urllib.parse import urlparse
 from requests.packages.urllib3.exceptions import InsecureRequestWarning
@@ -133,6 +134,8 @@ class AuraHelper:
 		self.aura_token = 'undefined' if not token else token
 		self.headers = {'User-Agent': USER_AGENT, 'Accept':'application/json'}
 		self.session = requests.session()
+		self.proxy = proxy
+		self.request_delay = 0.5 if proxy else 0  # 500ms delay between requests when using proxy
 
 		# If SID is not supplied, test guest access
 		if cookies is None:
@@ -150,7 +153,11 @@ class AuraHelper:
 		self.csp_trusted = []
 		self.gql_enabled = False
 		self.session.verify = False if insecure else True
-		self.session.proxies.update({} if not proxy else {'http':proxy, 'https':proxy})
+		if proxy:
+			logger.info(f"Configuring proxy: {proxy}")
+			self.session.proxies.update({'http': proxy, 'https': proxy})
+		else:
+			logger.verbose("No proxy configured")
    
 		# Find the aura endpoint
 		self.aura_endpoint = self.get_aura_endpoint() if not aura else aura
@@ -173,6 +180,40 @@ class AuraHelper:
 			'aura.token': self.aura_token
 		}
 		return message
+
+	def send_aura_single(self, action):
+		post_body = self.build_post_body([action])
+		action_id = action.get('id', 'unknown')
+		try:
+			if self.request_delay > 0:
+				time.sleep(self.request_delay)
+			if self.proxy:
+				logger.verbose(f"Sending action {action_id} via proxy {self.proxy}")
+			response = self.session.post(url=f"{self.url}{self.aura_endpoint}", headers=self.headers, data=post_body, timeout=90)
+			aura_response = AuraResponse(response)
+			if aura_response.actions_responses:
+				action_response = aura_response.actions_responses[0]
+				if action_response.is_error() and action_response.error_message:
+					logger.verbose(f"Action {action_id} returned error: {action_response.error_message}")
+				return action_response
+			return None
+		except requests.exceptions.ProxyError as e:
+			logger.error(f"Proxy error for action {action_id}: Verify proxy server is reachable at {self.proxy}")
+			logger.error(f"Error details: {str(e)}")
+			logger.debug(traceback.format_exc())
+		except requests.exceptions.SSLError as e:
+			logger.error(f"SSL error for action {action_id}, try using parameter -k to ignore invalid certificates")
+			logger.debug(traceback.format_exc())
+		except requests.exceptions.ConnectionError as e:
+			logger.error(f"Connection error for action {action_id}, check proxy settings: {str(e)}")
+			logger.debug(traceback.format_exc())
+		except requests.exceptions.ReadTimeout as e:
+			logger.error(f"Timeout for action {action_id}")
+			logger.debug(traceback.format_exc())
+		except Exception as e:
+			logger.error(f"Unexpected error for action {action_id}: {str(e)}")
+			logger.debug(traceback.format_exc())
+		return None
 
 	def send_aura_bulk(self, actions=[], chunk_size=100, dummy=False):
 		chunk_size = min(chunk_size,100) #Max is 100
@@ -314,15 +355,15 @@ class AuraHelper:
 	def get_records(self, objects):
 
 		results = {}
-		actions = []
+		logger.info(f"Attempting to retrieve information for {len(objects)} objects (individual requests)")
 		for object_name in objects:
 			params = {
 				"entityNameOrId":object_name,
-				"layoutType":"COMPACT",
-				"pageSize":1,
-				"currentPage":1,
+				"layoutType":"FULL",
+				"pageSize":100,
+				"currentPage":0,
 				"useTimeout":False,
-				"getCount":True,
+				"getCount":False,
 				"enableRowActions":False
 			}
 			action = AuraActionHelper.build_action(
@@ -331,17 +372,15 @@ class AuraHelper:
 				params
 			)
 
-			actions.append(action)
-
-		logger.info(f"Attempting to retrieve information for {len(objects)} objects")
-		actions_responses = self.send_aura_bulk(actions).actions_responses
-		for action_response in actions_responses:
-			object_name = action_response.id
-			if action_response.is_success():
-				total_count = action_response.return_value.get('totalCount') or 0
-				results[object_name] = {'records':[],'total_count': total_count}
-			elif action_response.is_error():
-				logger.debug(f'Could not retrieve records for {object_name}: {action_response.error_message}')
+			action_response = self.send_aura_single(action)
+			if action_response:
+				if action_response.is_success():
+					items = action_response.return_value.get('items', [])
+					total_count = len(items)
+					results[object_name] = {'records': items, 'total_count': total_count}
+					logger.verbose(f'Retrieved {total_count} items for {object_name}')
+				elif action_response.is_error():
+					logger.debug(f'Could not retrieve records for {object_name}: {action_response.error_message}')
 
 		logger.info(f'Retrieved information for {len(results)} objects')
 		return results
@@ -728,3 +767,117 @@ class AuraHelper:
 			logger.debug(traceback.format_exc())
 			logger.error('Error while querying the REST request for latest version')
 		return False
+
+	def get_object_info(self, objects):
+		results = {}
+		logger.info(f"Checking permissions for {len(objects)} objects using getObjectInfo (individual requests)")
+		for object_name in objects:
+			action = AuraActionHelper.build_action(
+				object_name,
+				"aura://RecordUiController/ACTION$getObjectInfo",
+				{"objectApiName": object_name}
+			)
+			action_response = self.send_aura_single(action)
+			if action_response:
+				if action_response.is_success():
+					results[object_name] = {'accessible': True, 'info': action_response.return_value}
+					logger.verbose(f'Object {object_name} is accessible')
+				elif action_response.is_error():
+					results[object_name] = {'accessible': False, 'error': action_response.error_message}
+					logger.debug(f'Could not access object {object_name}: {action_response.error_message}')
+
+		logger.info(f'Checked permissions for {len(results)} objects')
+		return results
+
+	def get_lists_by_object(self, objects):
+		results = {}
+		logger.info(f"Attempting to list accessible items for {len(objects)} objects (individual requests)")
+		for object_name in objects:
+			try:
+				action = AuraActionHelper.build_action(
+					object_name,
+					"aura://ListUiController/ACTION$getListsByObjectName",
+					{"objectApiName": object_name}
+				)
+
+				# Retry with longer timeout for this action
+				action_response = None
+				for attempt in range(2):
+					try:
+						action_response = self.send_aura_single(action)
+						if action_response:
+							break
+					except Exception as retry_e:
+						if attempt == 0:
+							logger.debug(f'First attempt failed for {object_name}, retrying...')
+						else:
+							raise
+
+				if action_response:
+					if action_response.is_success():
+						results[object_name] = action_response.return_value
+						logger.verbose(f'Retrieved lists for {object_name}')
+					elif action_response.is_error():
+						logger.debug(f'Could not retrieve lists for {object_name}: {action_response.error_message}')
+				else:
+					logger.debug(f'No response from getListsByObjectName for {object_name}')
+			except requests.exceptions.ProxyError:
+				logger.warning(f'Skipping lists enumeration for {object_name} - proxy connection failed for this action')
+			except Exception as e:
+				logger.error(f'Error retrieving lists for {object_name}: {str(e)}')
+				logger.debug(traceback.format_exc())
+
+		logger.info(f'Retrieved lists for {len(results)} objects')
+		return results
+
+	def extract_record_ids_from_items(self, all_records):
+		record_ids = []
+		for object_name in all_records:
+			if 'records' in all_records[object_name]:
+				for record in all_records[object_name]['records']:
+					if 'Id' in record:
+						record_ids.append(record['Id'])
+		logger.info(f"Extracted {len(record_ids)} record IDs from items")
+		return record_ids
+
+	def get_record_details(self, record_ids):
+		if not record_ids:
+			logger.info("No record IDs provided, skipping record details retrieval")
+			return []
+
+		results = []
+		logger.info(f"Attempting to retrieve details for {len(record_ids)} records (individual requests)")
+		for record_id in record_ids:
+			action = AuraActionHelper.build_action(
+				record_id,
+				"serviceComponent://ui.force.components.controllers.detail.DetailController/ACTION$getRecord",
+				{
+					"recordId": record_id,
+					"record": None,
+					"inContextOfComponent": "",
+					"mode": "VIEW",
+					"layoutType": "FULL",
+					"defaultFieldValues": None,
+					"navigationLocation": "LIST_VIEW_ROW"
+				}
+			)
+
+			action_response = self.send_aura_single(action)
+			if action_response:
+				if action_response.is_success():
+					results.append({
+						'recordId': record_id,
+						'accessible': True,
+						'data': action_response.return_value
+					})
+					logger.verbose(f'Retrieved record details for {record_id}')
+				elif action_response.is_error():
+					results.append({
+						'recordId': record_id,
+						'accessible': False,
+						'error': action_response.error_message
+					})
+					logger.debug(f'Could not retrieve record {record_id}: {action_response.error_message}')
+
+		logger.info(f'Retrieved details for {len([r for r in results if r["accessible"]])} records')
+		return results
