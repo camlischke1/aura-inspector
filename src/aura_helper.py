@@ -789,10 +789,24 @@ class AuraHelper:
 		logger.info(f'Checked permissions for {len(results)} objects')
 		return results
 
-	def get_lists_by_object(self, objects):
+	def get_lists_by_object(self, objects, object_info=None):
 		results = {}
-		logger.info(f"Attempting to list accessible items for {len(objects)} objects (individual requests)")
-		for object_name in objects:
+		supported_objects = objects
+
+		# Filter to only objects supported by UI API if we have object_info
+		if object_info:
+			supported_objects = []
+			unsupported_count = 0
+			for obj_name in objects:
+				if obj_name in object_info and object_info[obj_name].get('accessible'):
+					supported_objects.append(obj_name)
+				else:
+					unsupported_count += 1
+			if unsupported_count > 0:
+				logger.info(f'Skipping {unsupported_count} objects not supported by UI API')
+
+		logger.info(f"Attempting to list accessible items for {len(supported_objects)} objects (individual requests)")
+		for object_name in supported_objects:
 			try:
 				action = AuraActionHelper.build_action(
 					object_name,
@@ -800,32 +814,22 @@ class AuraHelper:
 					{"objectApiName": object_name}
 				)
 
-				# Retry with longer timeout for this action
-				action_response = None
-				for attempt in range(2):
-					try:
-						action_response = self.send_aura_single(action)
-						if action_response:
-							break
-					except Exception as retry_e:
-						if attempt == 0:
-							logger.debug(f'First attempt failed for {object_name}, retrying...')
-						else:
-							raise
-
+				action_response = self.send_aura_single(action)
 				if action_response:
 					if action_response.is_success():
 						results[object_name] = action_response.return_value
 						logger.verbose(f'Retrieved lists for {object_name}')
 					elif action_response.is_error():
-						logger.debug(f'Could not retrieve lists for {object_name}: {action_response.error_message}')
+						if 'not supported in UI API' in (action_response.error_message or ''):
+							logger.debug(f'{object_name} is not supported in UI API')
+						else:
+							logger.debug(f'Could not retrieve lists for {object_name}: {action_response.error_message}')
 				else:
 					logger.debug(f'No response from getListsByObjectName for {object_name}')
 			except requests.exceptions.ProxyError:
-				logger.warning(f'Skipping lists enumeration for {object_name} - proxy connection failed for this action')
+				logger.warning(f'Skipping lists enumeration for {object_name} - proxy connection failed')
 			except Exception as e:
-				logger.error(f'Error retrieving lists for {object_name}: {str(e)}')
-				logger.debug(traceback.format_exc())
+				logger.debug(f'Error retrieving lists for {object_name}: {str(e)}')
 
 		logger.info(f'Retrieved lists for {len(results)} objects')
 		return results

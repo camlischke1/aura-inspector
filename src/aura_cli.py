@@ -59,8 +59,8 @@ def audit(url, cookies, object_list, output_dir, proxy, fetch_max_data=False, in
 	# Check object permissions
 	object_info = aura.get_object_info(objects)
 
-	# Get accessible lists per object
-	lists_by_object = aura.get_lists_by_object(objects)
+	# Get accessible lists per object (only for UI API supported objects)
+	lists_by_object = aura.get_lists_by_object(objects, object_info=object_info)
 
 	all_records = []
 	all_records_gql = []
